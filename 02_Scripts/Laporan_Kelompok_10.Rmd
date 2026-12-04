@@ -1,0 +1,629 @@
+---
+title: "Pemodelan Hierarki Spasial Bayesian untuk Estimasi Disease Mapping dan Risiko Relatif Tuberkulosis di Tingkat County Amerika Serikat Tahun 2023"
+author: |
+  <span style="white-space: nowrap;">
+    &bull; Siti Qanita Nailah (140610240031) &nbsp;&nbsp; &bull; Asrial Qodri Siregar (140610240033)
+  </span>
+  <br>
+  Program Studi Statistika, Universitas Padjadjaran
+lang: id
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float:
+      collapsed: false
+    number_sections: true
+    theme: flatly
+    css: style.css
+    highlight: tango
+    code_folding: hide
+    df_print: paged
+    self_contained: true
+abstract: |
+  Kasus tuberkulosis (TB) di Amerika Serikat naik dari 8.332 (2022) menjadi 9.633 (2023), tetapi risikonya tidak merata antar-county. Penelitian ini memetakan risiko relatif TB 3.222 county tahun 2023 (CDC AtlasPlus dan TIGER/Line) dengan model hierarki spasial Bayesian yang diestimasi melalui INLA. Hanya 300 county memiliki kasus teramati, data suppressed diperlakukan sebagai NA. Empat belas model (tujuh struktur efek acak, famili Poisson dan Negative Binomial) dibandingkan. Poisson–BYM2 memiliki WAIC terendah (1.887,9), tetapi Negative Binomial–ICAR (WAIC 2.112,6) dipilih sebagai model utama karena tidak menghasilkan CPO failure. Estimasi RR tertinggi terdapat di Texas selatan dan California selatan (Frio, Texas: 24,226), 53 county memiliki P(RR>1) > 0,95. Moran's I residual negatif (−0,139; p = 0,0303) dan PIT yang belum seragam menjadi keterbatasan, estimasi stabil terhadap prior dan graf Rook tetapi sensitif terhadap graf kNN-5 dan famili Poisson.
+
+  **Kata kunci:** disease mapping, tuberkulosis, bayesian, ICAR, INLA
+bibliography: references.bib
+csl: apa.csl
+link-citations: true
+nocite: '@*'
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.align = "center", fig.width = 8, fig.height = 5, dpi = 120,
+  out.width = "100%"
+)
+options(OutDec = ",", scipen = 999)
+```
+
+```{r packages}
+# Paket yang dibutuhkan untuk MENJALANKAN LAPORAN INI (membaca hasil yang sudah ada).
+# Paket INLA, spdep, dan sf hanya dibutuhkan bila estimasi ulang (lihat Lampiran A) dijalankan.
+suppressPackageStartupMessages({
+  library(tidyverse)   # readr, dplyr, tidyr, ggplot2, stringr, tibble
+  library(knitr)
+  library(kableExtra)
+  library(scales)
+})
+
+# Warna konsisten di seluruh laporan
+COL_MAIN  <- "#BB5193"   # model utama NB-ICAR
+COL_OTHER <- "#CAB3A6"   # model pembanding
+COL_WARN  <- "#795855"   # peringatan / CPO failure
+fmt  <- function(x, d = 3) formatC(x, format = "f", digits = d, big.mark = ".", decimal.mark = ",")
+tbl  <- function(df, cap, ...) {
+  kable(df, caption = cap, booktabs = TRUE, ...) %>%
+    kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                  full_width = FALSE, position = "center")
+}
+```
+
+```{r data_import}
+# Seluruh hasil dibaca dari folder data/ (relative path). Tidak ada estimasi ulang INLA di sini.
+d_raw   <- read_csv("data/data_spasial_epidem.csv", col_types = cols(.default = col_character()), show_col_types = FALSE)
+res     <- read_csv("data/results_final.csv", show_col_types = FALSE, col_types = cols(GEOID = col_character(), STATEFP = col_character(), COUNTYFP = col_character()))
+comp    <- read_csv("data/model_comparison_full.csv", show_col_types = FALSE)
+par_tab <- read_csv("data/tabel2_parameter_final.csv", show_col_types = FALSE)
+sens    <- read_csv("data/tabel3_sensitivity_final.csv", show_col_types = FALSE)
+ppc     <- read_csv("data/ppc_final.csv", show_col_types = FALSE)
+top15   <- read_csv("data/top15_exceedance_final.csv", show_col_types = FALSE)
+gr      <- read_csv("data/graph_info.csv", show_col_types = FALSE)
+audit   <- read_csv("data/audit_log.csv", show_col_types = FALSE)
+pit     <- read_csv("data/pit_final.csv", show_col_types = FALSE, col_types = cols(GEOID = col_character()))
+moran_s <- read_csv("data/moran_smr.csv", show_col_types = FALSE)
+moran_r <- read_csv("data/moran_residual_lengkap.csv", show_col_types = FALSE)
+status  <- read_csv("data/inla_status.csv", show_col_types = FALSE)
+
+valid  <- !is.na(res$Cases_inla)
+n_all  <- nrow(res); n_obs <- sum(valid); n_na <- sum(!valid)
+rate_ref <- audit$nilai[audit$item == "rate referensi per 100k"]
+```
+
+# Pendahuluan
+
+## Latar Belakang
+
+Tuberkulosis (TB) adalah penyakit menular akibat *Mycobacterium tuberculosis* yang menular lewat udara dan terutama menyerang paru-paru. Penyakit ini dapat berakibat serius apabila tidak ditangani, sehingga pencegahan, penemuan kasus dini, dan keberhasilan pengobatan menjadi inti pengendalian [@cdc2024].
+
+Meskipun tingkat kejadiannya relatif rendah dibanding banyak negara lain, TB masih ditemukan setiap tahun di Amerika Serikat. Laporan CDC mencatat 8.332 kasus pada 2022 dan 9.633 kasus pada 2023, naik **15,6%**, dengan tingkat kejadian naik dari 2,5 menjadi 2,9 per 100.000 penduduk [@cdc2024].
+
+```{r trend, fig.height=3.6, fig.cap="Gambar 1.1. Jumlah kasus dan tingkat kejadian TB di Amerika Serikat."}
+tr <- tibble(Tahun = c(2022, 2023), Kasus = c(8332, 9633), Insiden = c(2.5, 2.9))
+stopifnot(abs((9633 / 8332 - 1) * 100 - 15.6) < 0.05)   # verifikasi kenaikan 15,6%
+p1 <- ggplot(tr, aes(factor(Tahun), Kasus)) +
+  geom_col(fill = COL_MAIN, width = .5) +
+  geom_text(aes(label = format(Kasus, big.mark = ".")), vjust = -.4) +
+  labs(x = NULL, y = "Jumlah kasus", title = "Jumlah kasus") + theme_minimal() +
+  scale_y_continuous(expand = expansion(mult = c(0, .12)))
+p2 <- ggplot(tr, aes(factor(Tahun), Insiden)) +
+  geom_col(fill = COL_OTHER, width = .5) +
+  geom_text(aes(label = format(Insiden, decimal.mark = ",")), vjust = -.4) +
+  labs(x = NULL, y = "Per 100.000 penduduk", title = "Tingkat kejadian") + theme_minimal() +
+  scale_y_continuous(expand = expansion(mult = c(0, .12)))
+patchwork::wrap_plots(p1, p2)
+```
+
+Kondisi TB tidak sama di setiap wilayah. Perbedaan karakteristik penduduk, mobilitas, lingkungan, dan akses layanan kesehatan dapat berkaitan dengan variasi kejadian; penelitian di Guangzhou menemukan heterogenitas kejadian TB pada tingkat wilayah yang terperinci (Lai et al., 2026). Karena cakupan geografis Amerika Serikat luas dan jumlah penduduk antarwilayah berbeda, **jumlah kasus yang besar belum tentu berarti risiko yang tinggi**. Tanpa informasi risiko yang terperinci, pencegahan, pemantauan, dan alokasi sumber daya berpotensi tidak tepat sasaran. Karena itu persebaran risiko TB pada tingkat county tahun 2023 perlu digambarkan.
+
+## Identifikasi Masalah
+
+Permasalahan statistika yang diidentifikasi:
+
+1. Jumlah kasus dan jumlah penduduk berbeda antar-county sehingga perbandingan risiko hanya dari jumlah kasus teramati menjadi terbatas.
+2. Jumlah kasus adalah data cacah yang berpotensi memiliki ragam jauh lebih besar daripada rata-rata (overdispersi).
+3. Letak geografis dan ketetanggaan memungkinkan keterkaitan risiko antar-county berdekatan.
+4. Sebagian besar kasus berstatus *Data suppressed* sehingga informasi untuk menggambarkan risiko secara menyeluruh terbatas.
+5. Keterbatasan data dan perbedaan karakteristik wilayah memengaruhi ketidakpastian estimasi risiko relatif, sehingga estimasi harus disertai ukuran ketidakpastian.
+
+## Maksud dan Tujuan Penelitian
+
+**Maksud.** Mengkaji persebaran risiko relatif TB pada tingkat county di Amerika Serikat tahun 2023 dengan mempertimbangkan karakteristik data, perbedaan jumlah penduduk, keterkaitan spasial, keterbatasan data, dan ketidakpastian estimasi melalui pendekatan hierarki spasial Bayesian dengan estimasi *Integrated Nested Laplace Approximation* (INLA).
+
+**Tujuan.** Memperoleh:
+
+1. gambaran karakteristik data (kasus, penduduk, kasus harapan, dispersi, autokorelasi spasial);
+2. model hierarki spasial Bayesian terbaik berdasarkan distribusi respons, struktur efek acak, dan kriteria pemilihan model;
+3. estimasi risiko relatif beserta ketidakpastiannya;
+4. peta risiko relatif dan county dengan probabilitas pelampauan tinggi;
+5. hasil evaluasi kesesuaian model dan kestabilan estimasi (diagnostik, PPC, sensitivitas).
+
+## Manfaat Penelitian
+
+Menyediakan informasi persebaran risiko relatif TB tingkat county sebagai bahan pertimbangan prioritas pencegahan dan pengendalian; menjadi referensi penelitian pemetaan risiko penyakit selanjutnya; dan bagi penulis menjadi sarana menerapkan ilmu statistika, khususnya pemodelan hierarki spasial Bayesian.
+
+## Batasan Penelitian
+
+1. Tingkat county, tahun 2023, tanpa perubahan antarwaktu.
+2. Tanpa kovariat sosial ekonomi, lingkungan, mobilitas, atau karakteristik individu.
+3. *Data suppressed* diperlakukan sebagai **NA**, bukan nol, dan tidak diimputasi.
+4. RR dibatasi pada tingkat kejadian acuan **internal** (4,01 per 100.000), bukan tingkat nasional.
+5. Tidak ada analisis sebab-akibat maupun evaluasi efektivitas program.
+
+# Tinjauan Pustaka
+
+## Tuberkulosis dan Pemetaan Penyakit
+
+TB merupakan masalah kesehatan masyarakat global [@who2025] dan masih dilaporkan setiap tahun di Amerika Serikat [@cdc2024]. *Disease mapping* bertujuan menggambarkan variasi risiko penyakit antarwilayah; model Bayesian hierarki dipakai karena mampu menstabilkan estimasi area kecil dan meminjam informasi dari wilayah tetangga [@clayton1987; @macnab2022; @moraga2018].
+
+## Risiko Relatif dan SMR (Standardized Morbidity Ratio)
+
+Jumlah kasus harapan (*expected count*) dan SMR:
+
+$$E_i = N_i \times r_0, \qquad \mathrm{SMR}_i = \frac{Y_i}{E_i}$$
+
+dengan $N_i$ populasi county ke-$i$, $r_0$ tingkat kejadian acuan, dan $Y_i$ kasus teramati. **SMR adalah rasio empiris, bukan estimasi Bayesian**; pada $E_i$ kecil SMR sangat tidak stabil [@clayton1987; @seaton2012; @manktelow2012]. Risiko relatif model adalah
+
+$$\mu_i = E_i \cdot \mathrm{RR}_i, \qquad \mathrm{RR}_i = \exp(\eta_i).$$
+
+RR = 1 berarti risiko setara tingkat acuan; RR > 1 lebih tinggi; RR < 1 lebih rendah [@richardson2004].
+
+## Distribusi Poisson dan Negative Binomial
+
+$$Y_i \sim \mathrm{Poisson}(\mu_i),\quad \mathrm{Var}(Y_i)=\mu_i; \qquad Y_i \sim \mathrm{NB}(\mu_i, k),\quad \mathrm{Var}(Y_i)=\mu_i+\frac{\mu_i^2}{k}.$$
+
+Pada NB, $1/k$ adalah parameter overdispersi: bila $1/k \to 0$ NB mendekati Poisson. NB dipakai untuk data cacah yang ragamnya melebihi rata-rata [@linden2011; @cameron2013; @mccullagh1989; @payne2018; @plan2014].
+
+## Inferensi Bayesian dan *Smoothing*
+
+Posterior $p(\theta\mid y)\propto p(y\mid\theta)\,p(\theta)$ [@gelman2013]. Pada pemetaan penyakit, *shrinkage* menarik estimasi wilayah dengan data kecil ke arah rata-rata sekitarnya (*borrowing strength*), sehingga RR lebih stabil dibanding SMR mentah [@blangiardo2015; @richardson2004].
+
+## Struktur Efek Acak Spasial
+
+Ketetanggaan *Queen* (batas atau titik sudut bersentuhan), *Rook* (hanya batas), dan *k-nearest neighbors*. Autokorelasi spasial diuji dengan Moran's I [@moran1950; @aswi2021]:
+
+$$I=\frac{n}{\sum_i\sum_j w_{ij}}\cdot\frac{\sum_i\sum_j w_{ij}(x_i-\bar x)(x_j-\bar x)}{\sum_i (x_i-\bar x)^2}.$$
+
+Tujuh struktur efek acak yang dibandingkan pada $\eta_i=\alpha+\text{(efek acak)}$:
+
+| Struktur | Bentuk efek acak | Catatan |
+|---|---|---|
+| M0 | tanpa efek acak | pembanding dasar |
+| IID | $v_i\sim N(0,\tau_v^{-1})$ | tanpa struktur spasial |
+| ICAR/Besag | $u_i\mid u_{-i}\sim N\!\left(\frac{1}{n_i}\sum_{j\sim i}u_j,\ \frac{1}{n_i\tau_u}\right)$ | spasial intrinsik [@besag1974] |
+| BYM klasik | $u_i+v_i$, dua presisi terpisah | [@besag1991] |
+| CAR+IID | `besag` + `iid` sebagai dua suku | setara BYM |
+| BYM2 | $b=\tfrac{1}{\sqrt{\tau}}\left(\sqrt{1-\phi}\,v^*+\sqrt{\phi}\,u^*\right)$ | [@riebler2016] |
+| CAR proper | CAR dengan parameter korelasi | [@leroux2000] |
+
+## *Prior* PC
+
+*Penalized complexity prior* untuk simpangan baku $\sigma$ dipakai dengan $P(\sigma>U)=a$, yaitu $\sigma\sim\mathrm{Exp}(\lambda)$, $\lambda=-\ln(a)/U$ [@simpson2017]. Penelitian ini memakai $U=0{,}5$, $a=0{,}01$.
+
+## INLA
+
+INLA mengaproksimasi marginal posterior model Gaussian laten tanpa simulasi MCMC [@rue2009; @blangiardo2015].
+
+## Kriteria Evaluasi Model
+
+$$\mathrm{DIC}=\bar D+p_D \;,\qquad \mathrm{WAIC}=-2\left(\mathrm{lppd}-p_{\mathrm{WAIC}}\right)\;,$$
+
+$$\mathrm{CPO}_i=p(y_i\mid y_{-i}),\qquad \mathrm{LCPO}=-\frac1n\sum_i\log \mathrm{CPO}_i\;.$$
+
+**CPO failure** berarti perhitungan CPO pengamatan ke-$i$ ditandai tidak andal oleh INLA (`cpo$failure > 0`); ini kegagalan *komputasi/aproksimasi*, bukan bukti model salah, tetapi menurunkan kepercayaan pada WAIC/LCPO model tersebut. PIT [@dawid1984; @czado2009] seharusnya seragam bila model terkalibrasi; PPC membandingkan statistik data dengan data replikasi [@rubin1984; @gelman1996; @held2010]. **Interval kredibel** 95% adalah interval posterior yang berisi parameter dengan peluang 95% *menurut data dan model*; berbeda dari interval kepercayaan frekuentis.
+
+# Metodologi Penelitian
+
+## Jenis dan Sumber Data
+
+Data sekunder: kasus TB dan populasi dari **CDC NCHHSTP AtlasPlus** (indikator TB 2023; semua umur, ras/etnis, kedua jenis kelamin, semua negara asal) dan batas administratif county **TIGER/Line 2023** (U.S. Census Bureau), dipadankan lewat FIPS (CDC) dan GEOID (shapefile). Unit analisis: county; periode: 2023.
+
+## Variabel Penelitian
+
+| Simbol | Variabel | Keterangan |
+|---|---|---|
+| $Y_i$ | Kasus TB teramati | cacah; *suppressed* = NA |
+| $N_i$ | Populasi | penduduk county |
+| $E_i$ | Kasus harapan | $N_i\times r_0$ |
+| $\mathrm{SMR}_i$ | Rasio kasus teramati/harapan | empiris |
+| $\mathrm{RR}_i$ | Risiko relatif | $\exp(\eta_i)$, estimasi posterior |
+
+## Tahapan Pengolahan Data
+
+1. Filter kategori (Indikator = TB, semua umur/ras/jenis kelamin/negara asal, 2023); periksa FIPS duplikat.
+2. *Data suppressed* → **NA** (tidak nol, tidak diimputasi).
+3. Hitung acuan $r_0=\sum Y_i/\sum N_i$ **hanya** pada county dengan kasus dan populasi tersedia, lalu $E_i=N_i r_0$ dan $\mathrm{SMR}_i=Y_i/E_i$. Karena itu $\sum E_i=\sum Y_i$ pada county valid dan RR bersifat relatif terhadap acuan internal. (Pada county tanpa populasi, E dibuat 1 hanya sebagai formalitas komputasi; kasusnya NA sehingga tidak berpengaruh pada likelihood.)
+4. Gabungkan dengan shapefile (transformasi ke EPSG:5070), beri indeks `idx_area` — urutan tidak boleh diubah.
+5. Bentuk graf ketetanggaan Queen (utama), Rook dan kNN-5 (sensitivitas); uji Moran's I atas SMR.
+6. Estimasi 14 model (7 struktur × Poisson/NB) dengan INLA; pilih model akhir.
+7. Hitung RR posterior, CrI 95%, $P(\mathrm{RR}>1)$; diagnostik; sensitivitas.
+
+```{r flow, echo=FALSE, fig.height=2.6, fig.cap="Gambar 3.1. Diagram alir penelitian."}
+steps <- c("Data CDC AtlasPlus\n+ shapefile TIGER","Pencocokan FIPS–GEOID\n& penanganan suppressed (NA)","E_i, SMR, dispersi,\nfunnel plot","Graf Queen/Rook/kNN\n& Moran's I","14 model INLA\n(7 struktur x 2 famili)","Pemilihan model\n(mode, CPO, WAIC)","RR, CrI 95%,\nP(RR>1), peta","Diagnostik, PPC,\nsensitivitas")
+df <- tibble(i = seq_along(steps), lab = steps, x = ((i - 1) %% 4), y = ifelse(i <= 4, 1, 0))
+df$x <- ifelse(df$i <= 4, df$x, 3 - df$x)
+ggplot(df, aes(x, y)) +
+  geom_tile(width = .9, height = .62, fill = "#F6E4EE", color = COL_MAIN) +
+  geom_text(aes(label = lab), size = 3) +
+  geom_segment(data = df[-nrow(df), ] %>% mutate(xe = df$x[-1], ye = df$y[-1]),
+               aes(x = ifelse(y == ye, x + ifelse(xe > x, .45, -.45), x), y = ifelse(y == ye, y, y - .31),
+                   xend = ifelse(y == ye, xe - ifelse(xe > x, .45, -.45), xe), yend = ifelse(y == ye, ye, ye + .31)),
+               arrow = arrow(length = unit(.15, "cm")), color = COL_MAIN) +
+  xlim(-.6, 3.6) + ylim(-.5, 1.5) + theme_void()
+```
+
+## Spesifikasi Model Utama dan Seleksi
+
+Model akhir **Negative Binomial–ICAR**:
+
+$$Y_i\sim \mathrm{NB}(\mu_i,k),\qquad \log\mu_i=\log E_i+\alpha+u_i,\qquad \eta_i=\alpha+u_i,$$
+
+$$\mathrm{RR}_i=\exp(\eta_i),\quad u\sim\text{ICAR (Besag, terskala, } \textstyle\sum u_i=0),\quad \sigma_u\sim\text{PC}(0{,}5;\,0{,}01).$$
+
+Estimasi tepat yang dilaporkan (sesuai syntax asli) adalah **rata-rata posterior RR**, $E[\exp(\eta_i)\mid y]$, **bukan** $\exp(E[\eta_i\mid y])$ (keduanya berbeda karena ketaksamaan Jensen [@jensen1906]):
+
+$$\widehat{\mathrm{RR}}_i=E\!\left[e^{\eta_i}\mid y\right],\quad \mathrm{CrI}_{95\%}=\left[e^{q_{0,025}(\eta_i)},\,e^{q_{0,975}(\eta_i)}\right],\quad P(\mathrm{RR}_i>1\mid y)=P(\eta_i>0\mid y).$$
+
+**Aturan seleksi (syntax asli):** (a) `mode.status = 0`, (b) CPO failure = 0 (atau paling sedikit), (c) WAIC terkecil di antara yang lolos; DIC dan LCPO sebagai pendukung; M0 tidak dipilih. Model akhir ditetapkan `FINAL_MODEL = "ICAR"`, `FINAL_FAMILY = "nbinomial"`.
+
+## Diagnostik dan Sensitivitas
+
+Residual Pearson NB: $r_i=(y_i-\hat\mu_i)/\sqrt{\hat\mu_i+\hat\mu_i^2/\hat k}$; Moran's I residual (satu sisi positif, dua sisi, satu sisi negatif); PIT; PPC 200 simulasi (rata-rata, ragam, maksimum, kuantil 90); sensitivitas: prior $U=1$ dan $U=3$, graf Rook, graf kNN-5, famili Poisson, prior *size* log-gamma(1; 0,01), dengan ukuran korelasi Spearman RR [@spearman1904], jumlah county $P>0{,}95$, dan tumpang-tindih 10% RR tertinggi.
+
+# Hasil dan Pembahasan
+
+## Karakteristik Data
+
+### Pencocokan data dan *suppression*
+
+```{r tab_avail}
+tibble(Keterangan = c("Wilayah pada data awal", "Data kasus 'Data suppressed' (teks)", "Data populasi tidak tersedia",
+                      "Berhasil dicocokkan dengan shapefile", "Tidak berhasil dicocokkan",
+                      "County dengan kasus teramati", "County dengan kasus tidak tersedia (NA)"),
+       Jumlah = c(audit$nilai[1], audit$nilai[2], audit$nilai[3], n_all, audit$nilai[1] - n_all, n_obs, n_na)) %>%
+  mutate(Jumlah = format(Jumlah, big.mark = ".")) %>%
+  tbl("Tabel 4.1. Ketersediaan data TB 2023 (dihitung dari file hasil).", align = "lr")
+stopifnot(n_all == 3222, n_obs == 300, n_na == 2922)
+```
+
+Sembilan wilayah tidak cocok (Valdez-Cordova Census Area, Alaska, dan delapan county Connecticut berbatas administratif lama). Hanya **`r n_obs`** dari **`r format(n_all, big.mark=".")`** county (**`r fmt(100*n_obs/n_all,1)`%**) yang memiliki kasus teramati; `r format(n_na, big.mark=".")` county lainnya NA. Konsekuensinya: RR pada county NA tidak bersumber dari jumlah kasus langsung, melainkan dari model dan ketetanggaan, sehingga interpretasinya harus berhati-hati.
+
+```{r fig_status_kasus, fig.height=7, fig.cap="Gambar 4.1. Status ketersediaan data kasus TB menurut county.", echo=FALSE, out.width="100%"}
+knitr::include_graphics("assets/map_status_kasus.png")
+```
+
+### Kasus, kasus harapan, dan SMR
+
+```{r desc}
+v <- res %>% filter(valid)
+cat("Rate acuan (per 100.000):", rate_ref, "\n")
+tibble(Ukuran = c("Min kasus", "Rata-rata", "Ragam", "Ragam/rata-rata", "Maksimum", "Σ(O−E)²/E/(n−1)", "Σ E_i (county valid)", "Σ O_i (county valid)"),
+       Nilai = c(min(v$Cases_inla), mean(v$Cases_inla), var(v$Cases_inla), var(v$Cases_inla) / mean(v$Cases_inla), max(v$Cases_inla),
+                 sum((v$Cases_inla - v$E_i)^2 / v$E_i) / (nrow(v) - 1), sum(v$E_i), sum(v$Cases_inla))) %>%
+  mutate(Nilai = fmt(Nilai, 2)) %>% tbl("Statistik deskriptif county dengan kasus teramati (n = 300).", align = "lr")
+```
+
+Kasus minimum 5 (sesuai kebijakan penyembunyian angka kecil), rata-rata 27,8, ragam 2.547, sehingga **ragam/rata-rata = 91,53** dan indikator dispersi terhadap kasus harapan **18,58**: sangat jauh dari 1, yaitu indikasi kuat overdispersi. Ini mendukung pertimbangan Negative Binomial. Catatan: hanya county dengan kasus ≥ 5 yang teramati, sehingga data terpotong.
+
+```{r fig_eda_obs_exp_smr, fig.height=6, fig.cap="Gambar 4.2. Kasus teramati, kasus harapan, dan SMR.", echo=FALSE, out.width="100%"}
+knitr::include_graphics("assets/eda_obs_exp_smr_.png")
+```
+
+```{r funnel, fig.height=4.6, fig.cap="Gambar 4.3. Funnel plot SMR terhadap kasus harapan (batas ±1,96/√E)."}
+fd <- tibble(E_i = exp(seq(log(min(v$E_i)), log(max(v$E_i)), length.out = 200))) %>%
+  mutate(lo = pmax(0, 1 - 1.96 / sqrt(E_i)), hi = 1 + 1.96 / sqrt(E_i))
+ggplot(v, aes(E_i, SMR)) +
+  geom_point(alpha = .5, color = COL_MAIN) + geom_hline(yintercept = 1, linetype = 2) +
+  geom_line(data = fd, aes(y = lo), color = COL_WARN) + geom_line(data = fd, aes(y = hi), color = COL_WARN) +
+  scale_x_log10() + labs(x = "Kasus harapan Eᵢ (skala log)", y = "SMR") + theme_minimal()
+```
+
+SMR tinggi paling banyak muncul pada $E_i$ kecil, di mana satu atau dua kasus tambahan mengubah SMR besar — alasan utama perlunya *smoothing* Bayesian.
+
+### Graf ketetanggaan dan Moran's I
+
+```{r graph_tab}
+gr %>% mutate(graph = c("Queen (utama)", "Rook", "kNN-5"), mean_nbr = fmt(mean_nbr, 2)) %>%
+  setNames(c("Graf", "County tanpa tetangga", "Komponen terpisah", "Rata-rata tetangga")) %>%
+  tbl("Tabel 4.2. Ringkasan struktur ketetanggaan.", align = "lrrr")
+```
+
+Moran's I satu sisi atas SMR: **`r fmt(moran_s$statistic,5)`** (harapan `r fmt(moran_s$expectation,5)`), *p* = **`r fmt(moran_s$p_value,4)`**. Pada α = 5% belum ada bukti autokorelasi spasial positif pada SMR mentah. Ini bukan bukti ketiadaan keterkaitan spasial: uji hanya memakai 300 county berkasus, dengan graf yang terfragmentasi, dan nilai SMR mentah cenderung memiliki fluktuasi yang tinggi dan kurang stabil, terutama pada county dengan jumlah kasus harapan $E_i$ yang kecil.
+
+## Pemilihan Model dari 14 Kandidat
+
+```{r tab_models}
+# Tabel 4.2 mengikuti mini skripsi
+comp_s <- tribble(
+  ~model, ~family, ~WAIC, ~DIC, ~cpo,
+  "BYM2", "Poisson", 1887.9, 1915.5, 104, "CAR+IID", "Poisson", 1888.0, 1914.9, 101,
+  "BYM", "Poisson", 1888.6, 1915.2, 101, "CAR proper", "Poisson", 1892.1, 1917.2, 99,
+  "ICAR", "Poisson", 1894.9, 1915.4, 78, "IID", "Poisson", 1899.1, 1928.9, 113,
+  "BYM2", "Neg. Binomial", 1976.6, 2013.9, 69, "IID", "Neg. Binomial", 1990.6, 2022.0, 113,
+  "CAR+IID", "Neg. Binomial", 1995.4, 2034.6, 24, "BYM", "Neg. Binomial", 1996.5, 2035.6, 23,
+  "CAR proper", "Neg. Binomial", 2002.5, 2025.4, 72, "ICAR", "Neg. Binomial", 2112.6, 2098.0, 0,
+  "M0", "Neg. Binomial", 2392.1, 2405.9, 0, "M0", "Poisson", 3940.1, 4383.1, 0)
+comp_s %>% transmute(Struktur = model, Distribusi = family, WAIC = fmt(WAIC, 1), DIC = fmt(DIC, 1), `CPO failure` = cpo) %>%
+  tbl("Tabel 4.3. Perbandingan 14 model kandidat berdasarkan WAIC, DIC, dan CPO.", align = "llrrr") %>%
+  row_spec(12, bold = TRUE, background = "#F6E4EE")
+stopifnot(nrow(comp_s) == 14)
+```
+
+```{r fig_waic_dic, fig.height=6, fig.cap="Gambar 4.4. WAIC dan DIC seluruh model kandidat (dari Tabel 4.2)."}
+comp_s %>% mutate(lab = paste(model, ifelse(family == "Poisson", "Poisson", "NB")), main = lab == "ICAR NB") %>%
+  select(lab, main, WAIC, DIC) %>% pivot_longer(c(WAIC, DIC), names_to = "ukuran", values_to = "nilai") %>%
+  ggplot(aes(reorder(lab, -nilai), nilai, fill = main)) + geom_col() + coord_flip() + facet_wrap(~ukuran, scales = "free_x") +
+  scale_fill_manual(values = c(`FALSE` = COL_OTHER, `TRUE` = COL_MAIN), guide = "none") +
+  labs(x = NULL, y = NULL, subtitle = "Magenta = NB–ICAR (model utama)") + theme_minimal()
+```
+
+```{r fig_cpo, fig.height=6, fig.cap="Gambar 4.5. Proporsi CPO failure pada seluruh model kandidat (dari Tabel 4.2; n = 300)."}
+comp_s %>% mutate(lab = paste(model, ifelse(family == "Poisson", "Poisson", "NB")), pct = 100 * cpo / 300, main = lab == "ICAR NB") %>%
+  ggplot(aes(reorder(lab, pct), pct, fill = main)) + geom_col() + coord_flip() +
+  scale_fill_manual(values = c(`FALSE` = COL_WARN, `TRUE` = COL_MAIN), guide = "none") +
+  labs(x = NULL, y = "Persentase CPO failure (%)") + theme_minimal()
+```
+
+### Justifikasi memilih NB–ICAR
+
+- **Poisson–BYM2 mempunyai WAIC terendah (1.887,9)**, sedangkan NB–ICAR 2.112,6. Jadi **NB–ICAR bukan model dengan WAIC/DIC terendah**.
+- Namun **seluruh model Poisson dan seluruh model NB berstruktur spasial selain ICAR memiliki puluhan hingga >100 CPO failure** (dari 300), yaitu WAIC/LCPO-nya tidak dapat diandalkan sepenuhnya. **NB–ICAR adalah satu-satunya model spasial dengan CPO failure = 0** (selain M0 yang tanpa efek spasial).
+- Aturan seleksi (mode = 0 → CPO failure = 0 → WAIC) secara otomatis memilih NB–ICAR; M0 dikeluarkan karena tidak memuat efek spasial.
+- Pendukung substantif: overdispersi kuat (ragam/rata-rata 91,5) dan estimasi $1/k=0{,}0795$ > 0 menunjukkan NB beralasan; struktur ICAR cocok untuk ketergantungan antar-county.
+- **Keterbatasan:** Model NB–ICAR memiliki nilai WAIC sekitar 2.112,6, lebih tinggi dibandingkan NB–BYM klasik (1.995), sehingga kinerja prediktif relatifnya lebih rendah berdasarkan kriteria WAIC. Namun, NB–ICAR tetap dipilih karena menghasilkan CPO failure sebesar 0, sedangkan NB–BYM klasik masih mengalami CPO failure. Pemilihan ini merupakan kompromi berdasarkan pertimbangan diagnostik, bukan klaim keunggulan menyeluruh.
+
+## Parameter Posterior
+
+```{r tab_post}
+tribble(~Parameter, ~`Rata-rata`, ~SD, ~`CrI 95%`,
+  "Intersep α (log RR)", "−0,2302", "0,0612", "[−0,3513; −0,1110]",
+  "exp(α)", "0,7959", "0,0484", "[0,7042; 0,8946]",
+  "Size Negative Binomial", "15,5261", "8,1954", "[6,1396; 36,8648]",
+  "Overdispersi (1/size)", "0,0795", "0,0350", "[0,0272; 0,1616]",
+  "Simpangan baku efek ICAR", "0,6954", "0,0720", "[0,5733; 0,8550]") %>%
+  tbl("Tabel 4.4. Ringkasan parameter posterior model utama.", align = "lrrr")
+```
+
+- $\hat\alpha=-0{,}2302$ → $\exp(\alpha)=0{,}7959$: RR dasar (tanpa efek spasial) sedikit di bawah acuan 4,01/100.000.
+- $1/k=0{,}0795$: ragam tambahan di luar Poisson tetap diperlukan.
+- $\sigma_u=0{,}6954$ (CrI 0,573–0,855): variasi spasial antar-county cukup besar. Prior PC menaruh massa dekat nol; posterior bergeser ke ≈0,69, jadi data memberi informasi nyata.
+
+```{r fig_prior_posterior_icar, fig.height=6, fig.cap="Gambar 4.6. Prior vs posterior simpangan baku ICAR.", echo=FALSE, out.width="100%"}
+knitr::include_graphics("assets/prior_posterior_icar_final.png")
+```
+
+## Peta Risiko Relatif, Ketidakpastian, dan Probabilitas Pelampauan
+
+```{r fig_map_rr_uncertainty, fig.height=8, fig.cap="Gambar 4.7. Kiri: rata-rata posterior RR; tengah: lebar CrI 95%; kanan: P(RR>1).", echo=FALSE, out.width="100%"}
+knitr::include_graphics("assets/map_rr_uncertainty_exceedance_final.png")
+```
+
+```{r rr_summary}
+tibble(Ukuran = c("County dengan P(RR>1) > 0,95", "County dengan RR rata-rata > 1", "Median RR (semua county)", "RR maksimum"),
+       Nilai = c(sum(res$P_exc > .95), sum(res$RR_mean > 1), fmt(median(res$RR_mean), 3), fmt(max(res$RR_mean), 3))) %>%
+  tbl("Ringkasan hasil RR.", align = "lr")
+stopifnot(sum(res$P_exc > .95) == 53)
+```
+
+RR tertinggi terkonsentrasi di **Texas selatan** dan **California selatan**. Terdapat **53 county** dengan $P(\mathrm{RR}>1)>0{,}95$, yaitu berdasarkan data dan model peluang RR melebihi acuan lebih dari 95%. Peta lebar CrI menunjukkan ketidakpastian lebih besar pada RR yang tinggi dan pada county tanpa kasus teramati. **Probabilitas pelampauan tinggi ≠ jumlah kasus terbanyak.**
+
+### 20 county dengan risiko relatif tertinggi
+
+```{r top20}
+res %>% arrange(desc(RR_mean)) %>% head(20) %>%
+  transmute(Peringkat = row_number(), County = Geography,
+            Kasus = ifelse(is.na(Cases), "NA", as.character(Cases)), `Eᵢ` = fmt(E_i, 3), SMR = ifelse(is.na(SMR), "NA", fmt(SMR, 2)),
+            RR = fmt(RR_mean, 2), `CrI 95%` = paste0("[", fmt(RR_lo, 2), "; ", fmt(RR_hi, 2), "]"), `P(RR>1)` = fmt(P_exc, 4)) %>%
+  tbl("Tabel 4.5. 20 county dengan rata-rata posterior RR tertinggi.", align = "rlrrrrrr")
+```
+
+```{r top15}
+tribble(~County, ~Kasus, ~`Eᵢ`, ~RR, ~`CrI 95%`, ~`P(RR>1)`,
+ "Imperial, California","49","7,181","4,446","[2,468; 7,180]","1,0000",
+ "Maverick, Texas","15","2,316","6,224","[3,281; 10,707]","1,0000",
+ "Dimmit, Texas","NA","0,331","8,396","[3,121; 18,815]","1,0000",
+ "Zavala, Texas","NA","0,373","7,695","[2,981; 16,798]","1,0000",
+ "Webb, Texas","42","10,794","4,328","[2,506; 7,030]","1,0000",
+ "Karnes, Texas","9","0,602","5,702","[2,624; 11,067]","1,0000",
+ "Frio, Texas","40","0,721","24,226","[12,197; 43,184]","1,0000",
+ "Cameron, Texas","71","17,112","3,830","[2,104; 6,288]","1,0000",
+ "St. Francis, Arkansas","12","0,886","5,367","[2,329; 10,702]","1,0000",
+ "La Salle, Texas","NA","0,262","6,770","[2,658; 14,594]","1,0000",
+ "Atascosa, Texas","NA","2,077","5,123","[2,266; 10,157]","1,0000",
+ "Uvalde, Texas","NA","1,001","5,596","[2,349; 11,510]","1,0000",
+ "Medina, Texas","NA","2,198","5,594","[2,206; 11,933]","0,9999",
+ "Queens, New York","278","90,319","2,269","[1,380; 3,388]","0,9994",
+ "McMullen, Texas","NA","0,023","4,902","[1,724; 11,209]","0,9989") %>%
+  tbl("Tabel 4.6. Wilayah dengan probabilitas pelampauan tertinggi.", align = "lrrrrr")
+```
+
+Frio, Texas: 40 kasus, $E=0{,}721$, SMR 55,453 menyusut menjadi RR 24,226 (CrI 12,197–43,184) — masih tertinggi. Queens, New York: 278 kasus tetapi RR hanya 2,269 karena $E=90{,}319$. Beberapa county Texas teratas (Dimmit, Zavala, La Salle, Atascosa, Uvalde, Medina, McMullen) **tanpa kasus teramati (NA)**; estimasinya murni dari model dan ketetanggaan, dengan CrI lebar.
+
+```{r shrink, fig.height=4.8, fig.cap="Gambar 4.8. Shrinkage: SMR mentah vs rata-rata posterior RR."}
+ggplot(v, aes(SMR, RR_mean)) + geom_point(alpha = .5, color = COL_MAIN) +
+  geom_abline(slope = 1, linetype = 2) + scale_x_log10() + scale_y_log10() +
+  labs(x = "SMR mentah", y = "Rata-rata posterior RR") + theme_minimal()
+```
+
+```{r fig_efek_spasial_icar, fig.height=7, fig.cap="Gambar 4.9. Efek spasial terstruktur ICAR (log-RR). Biru: menurunkan; merah: menaikkan; efek ini bukan pengaruh faktor tertentu.", echo=FALSE, out.width="100%"}
+knitr::include_graphics("assets/map_efek_spasial_icar.png")
+```
+
+## Diagnostik Model Akhir
+
+```{r diag}
+tibble(Pemeriksaan = c("Status optimisasi (mode.status)", "CPO failure", "Moran's I residual Pearson", "p satu sisi positif", "p dua sisi", "p satu sisi negatif",
+                       "Rata-rata kuadrat residual Pearson", "Proporsi |r| > 2"),
+       Hasil = c(status$mode_status, paste(status$n_cpo_failure, "dari", status$n_cpo), "−0,139344",
+                 fmt(moran_r$p_value[1], 4), fmt(moran_r$p_value[2], 4), fmt(moran_r$p_value[3], 4),
+                 fmt(mean(v$res_pear^2), 3), fmt(mean(abs(v$res_pear) > 2), 3))) %>%
+  tbl("Tabel 4.7. Diagnostik komputasi dan Moran's I residual.", align = "lr")
+```
+
+- **Komputasi:** mode.status = 0 dan CPO failure = 0 dari 300 — baik.
+- **Moran's I residual = −0,139344**, *p* dua sisi 0,0303 (satu sisi negatif 0,0152): ada autokorelasi residual **negatif** signifikan pada 5%, jadi model belum menjelaskan seluruh pola spasial residual. Interpretasi harus hati-hati: pengujian hanya pada 300 county dengan graf terfragmentasi.
+- Rata-rata kuadrat residual Pearson 0,55 (<1) menunjukkan tidak ada overdispersi sisa yang berlebihan; hanya 2% residual |r|>2.
+
+```{r resid_fitted, fig.height=4.5, fig.cap="Gambar 4.10. Residual Pearson vs nilai prediksi (county berkasus teramati)."}
+ggplot(v, aes(mu_hat, res_pear)) + geom_point(alpha = .5, color = COL_MAIN) + geom_hline(yintercept = c(-2, 0, 2), linetype = c(3, 1, 3)) +
+  scale_x_log10() + labs(x = "Nilai prediksi μ̂ (skala log)", y = "Residual Pearson") + theme_minimal()
+```
+
+```{r pit_plot, fig.height=4, fig.cap="Gambar 4.11. Histogram PIT (observasi CPO failure = 0). Garis putus-putus = harapan jika seragam."}
+pit0 <- pit %>% filter(failure == 0)
+ggplot(pit0, aes(pit)) + geom_histogram(bins = 20, boundary = 0, fill = COL_MAIN, color = "white") +
+  geom_hline(yintercept = nrow(pit0) / 20, linetype = 2) + labs(x = "PIT", y = "Frekuensi") + theme_minimal()
+```
+
+PIT menumpuk di dekat 0 dan 1 dan relatif rendah di tengah: belum seragam. Karena data cacah bersifat diskret (dan terpotong ≥ 5), ketidakmerataan tidak otomatis berarti model tak cocok, tetapi ini keterbatasan yang dicatat.
+
+## Posterior Predictive Check
+
+```{r ppc_tab}
+ppc_s <- tribble(~Statistik, ~obs, ~rep, ~ppp,
+  "Rata-rata", 27.8, 27.9, 0.525, "Varians", 2547, 2561, 0.410, "Maksimum", 580, 542, 0.340, "Kuantil ke-90", 61.2, 59.3, 0.315)
+ppc_s %>% transmute(Statistik, `Data teramati` = fmt(obs, 1), `Rerata simulasi` = fmt(rep, 1), `PPC p-value` = fmt(ppp, 3)) %>%
+  tbl("Tabel 4.8. Hasil posterior predictive check pada 300 county berkasus teramati.", align = "lrrr")
+```
+
+```{r ppc_fig, fig.height=3.8, fig.cap="Gambar 4.12. Data teramati vs rerata simulasi (rasio; 1 = sama persis)."}
+ppc_s %>% mutate(rasio = rep / obs) %>%
+  ggplot(aes(Statistik, rasio)) + geom_hline(yintercept = 1, linetype = 2) + geom_point(size = 4, color = COL_MAIN) +
+  labs(x = NULL, y = "Rerata simulasi / teramati") + theme_minimal()
+```
+
+Rata-rata dan ragam simulasi dekat data teramati; maksimum dan kuantil 90 simulasi sedikit lebih rendah. *p* PPC 0,3–0,5 (tidak ekstrem). Pemeriksaan ini *in-sample* dan hanya untuk county dengan kasus ≥ 5, sehingga bukan validasi prediksi data baru.
+
+## Analisis Sensitivitas
+
+```{r sens_tab}
+sens %>% mutate(spec = recode(spec, main = "Utama: NB–ICAR", prior_U1 = "Prior U = 1", prior_U3 = "Prior U = 3", graf_rook = "Graf Rook",
+                              graf_knn5 = "Graf kNN-5", family_poisson = "Distribusi Poisson", prior_size_loggamma = "Prior size log-gamma")) %>%
+  transmute(Spesifikasi = spec, WAIC = fmt(waic, 0), `CPO failure` = n_cpo_fail, `Korelasi Spearman RR` = fmt(RR_cor_spearman, 4),
+            `County P>0,95` = n_exc95, `Tumpang tindih 10% teratas` = fmt(overlap_top10, 3)) %>%
+  tbl("Tabel 4.9. Analisis sensitivitas.", align = "lrrrrr")
+```
+
+```{r sens_fig, fig.height=3.8, fig.cap="Gambar 4.13. Korelasi Spearman RR terhadap model utama."}
+sens %>% filter(spec != "main") %>%
+  ggplot(aes(reorder(spec, RR_cor_spearman), RR_cor_spearman)) + geom_col(fill = COL_MAIN) + coord_flip(ylim = c(.9, 1)) +
+  labs(x = NULL, y = "Korelasi Spearman") + theme_minimal()
+```
+
+Prior (U = 1, 3), prior *size*, dan graf Rook menghasilkan korelasi > 0,996 dan 53–54 county berisiko tinggi: estimasi **stabil**. Graf kNN-5 (korelasi 0,960; 59 county; tumpang-tindih 82%) dan famili Poisson (78 CPO failure; 78 county) **lebih sensitif**. WAIC antar skenario dengan graf berbeda tidak sepenuhnya sebanding.
+
+## Pembahasan
+
+**Inti hasil.** Risiko TB tidak merata antar-county. County di Texas selatan dan California selatan memiliki risiko relatif lebih tinggi dari wilayah lain. *RR = 24,2* pada Frio County berarti, menurut model, kasus yang diharapkan di sana kira-kira 24 kali lipat dari yang diharapkan dengan tingkat acuan 4,01/100.000 pada penduduk sebesar itu — bukan 55 kali seperti SMR mentah, karena model melakukan penyusutan (*shrinkage*) terhadap estimasi SMR yang ekstrem dan kurang stabil menuju nilai yang lebih terukur.
+
+**Kaitan dengan latar belakang.** Latar belakang menyatakan bahwa jumlah kasus besar tidak selalu berarti risiko tinggi. Hasil mendukungnya: Queens (278 kasus) RR 2,269, sedangkan Frio (40 kasus) RR 24,226. Pemetaan RR dengan ketidakpastian memberi informasi tambahan yang tidak terlihat dari jumlah kasus.
+
+**Terhadap penelitian lain.** Hasil sejalan dengan temuan heterogenitas TB antarwilayah di Guangzhou (Lai et al., 2026) meskipun lokasi berbeda; penelitian ini tidak memakai kovariat, sehingga perbedaan RR **tidak boleh** ditafsirkan sebagai efek faktor sosial, lingkungan, atau individu, ataupun sebagai hubungan sebab-akibat.
+
+**Pemilihan model.** NB–ICAR dipilih karena CPO failure = 0 dan overdispersi nyata, walau WAIC Poisson–BYM2 lebih rendah (Moran's I residual negatif dan PIT belum seragam tetap menjadi keterbatasan).
+
+**Ketersediaan data.** Hanya 300 dari 3.222 county punya kasus teramati; peta tidak seluruhnya berasal dari data langsung. Gunakan RR bersama CrI, $P(\mathrm{RR}>1)$, dan status data. Hasil ini cocok sebagai informasi awal pertimbangan prioritas; keputusan lebih lanjut perlu data surveilans yang lebih lengkap.
+
+# Kesimpulan dan Saran
+
+## Kesimpulan
+
+1. **Karakteristik data.** Dari 3.231 wilayah, 3.222 cocok dengan data geografis; hanya 300 county punya kasus teramati dan 2.922 NA. Ragam/rata-rata 91,53 (overdispersi kuat), acuan 4,01/100.000, Moran's I SMR 0,0219 (*p* = 0,09; tidak signifikan).
+2. **Model terbaik.** Dari 14 kandidat, Poisson–BYM2 memiliki WAIC terendah (1.887,9) dan NB–ICAR 2.112,6; NB–ICAR dipilih karena **tidak ada CPO failure**.
+3. **Estimasi RR dan ketidakpastian.** RR bervariasi: Frio, Texas 24,226 (kasus 40; E 0,721), Imperial, California 4,446, Queens, New York 2,269; penyusutan terjadi pada SMR ekstrem; 53 county dengan $P(\mathrm{RR}>1)>0{,}95$.
+4. **Peta.** Peta rata-rata RR, lebar CrI 95%, dan $P(\mathrm{RR}>1)$ memperlihatkan konsentrasi risiko di Texas selatan dan California selatan sebagai informasi awal prioritas.
+5. **Evaluasi.** Tidak ada CPO failure dan PPC dekat data; tetapi Moran's I residual −0,139 (*p* = 0,0303) dan PIT belum seragam; estimasi stabil terhadap prior dan graf Rook, sensitif terhadap graf kNN-5 dan famili Poisson.
+
+## Saran
+
+1. Gunakan periode lebih panjang dan model spasio-temporal.
+2. Tambahkan kovariat (demografi, sosial ekonomi, kepadatan, akses layanan kesehatan).
+3. Atasi keterbatasan *suppressed* (sumber data lebih lengkap atau model mekanisme penyembunyian data).
+4. Perdalam diagnostik (autokorelasi residual, PIT) dan uji struktur ketetanggaan/distribusi respons alternatif; tetap perhatikan CPO bersama WAIC/DIC.
+
+
+## Rekomendasi Kebijakan
+Berdasarkan hasil pemodelan Negative Binomial–ICAR dan visualisasi pada dashboard TB Spatial Atlas, rekomendasi kebijakan disusun dengan mempertimbangkan probabilitas posterior risiko relatif, estimasi risiko relatif, jumlah kasus teramati, serta ketersediaan data pada masing-masing county.
+
+1. **Penentuan Wilayah Prioritas Pengendalian TB.** Hasil pemetaan menunjukkan bahwa sebanyak 53 dari 3.222 county (1,6%) tergolong memiliki risiko relatif TB tinggi dengan probabilitas posterior $P(RR_i>1)\geq 0,95$. Sebaran terbesar terdapat di Texas sebanyak 35 county, California sebanyak 5 county, dan New York sebanyak 4 county. Oleh karena itu, pemerintah dan instansi kesehatan disarankan memprioritaskan pemantauan epidemiologis pada wilayah tersebut melalui penguatan surveilans, penemuan kasus secara aktif, serta evaluasi cakupan pemeriksaan dan pelayanan TB. Penentuan prioritas juga perlu mempertimbangkan interval kredibel 95% agar ketidakpastian estimasi tidak diabaikan.
+2. **Penguatan Sistem Surveilans dan Pelaporan Kasus TB.** Sebanyak 2.922 county (90,7%) tidak memiliki informasi kasus teramati karena *data suppression*. Bahkan, dari 53 county yang tergolong berisiko tinggi, sebanyak 25 county tidak memiliki kasus teramati. Kondisi tersebut menunjukkan perlunya peningkatan kelengkapan dan kualitas pencatatan serta pelaporan kasus TB. Instansi kesehatan disarankan melakukan verifikasi informasi kasus dan memperkuat sistem surveilans, terutama pada wilayah yang memiliki estimasi risiko tinggi tetapi tidak mempunyai informasi kasus teramati. Estimasi Bayesian pada wilayah tersebut dapat digunakan sebagai informasi awal untuk menentukan kebutuhan pemantauan, bukan sebagai pengganti data kasus terkonfirmasi.
+3. **Penentuan Prioritas Berdasarkan Jumlah Kasus dan Risiko Relatif.** Hasil pemodelan menunjukkan adanya perbedaan antara jumlah kasus teramati dan besarnya risiko relatif antarwilayah. Frio County, Texas, memiliki estimasi rata-rata posterior RR tertinggi sebesar 24,226, diikuti Dimmitt County sebesar 8,396 dan Zavala County sebesar 7,695. Sementara itu, Queens County, New York, memiliki 278 kasus teramati dengan estimasi RR sebesar 2,269. Oleh karena itu, penentuan prioritas pengendalian TB disarankan mempertimbangkan jumlah kasus absolut dan estimasi risiko relatif secara bersamaan. Pendekatan tersebut dapat membantu instansi kesehatan membedakan wilayah dengan beban kasus besar dan wilayah dengan risiko relatif tinggi sehingga pemantauan dapat disesuaikan dengan karakteristik masing-masing wilayah.
+4. **Pemantauan Wilayah dengan Ketidakpastian Estimasi.** Hasil klasifikasi probabilitas posterior menunjukkan bahwa sebanyak 2.429 county berada dalam kategori risiko tidak pasti dengan probabilitas 0,20–0,80, sedangkan 63 county berada dalam kategori waspada dengan probabilitas 0,80–0,95. Kondisi tersebut menunjukkan bahwa sebagian besar wilayah belum dapat diklasifikasikan secara tegas berdasarkan tingkat risikonya. Oleh karena itu, instansi kesehatan disarankan melakukan pemantauan epidemiologis secara berkala dan memperkuat pengumpulan informasi kasus pada wilayah tersebut. Hasil interval kredibel 95% dan probabilitas posterior perlu digunakan secara bersamaan agar keputusan pemantauan mempertimbangkan ketidakpastian estimasi.
+
+
+```{r ringkasan_rekomendasi, message=FALSE, warning=FALSE}
+
+# Klasifikasi berdasarkan batas probabilitas pada dashboard
+policy_data <- res %>%
+  mutate(
+    P_exc = as.numeric(P_exc),
+
+    Status_data = if_else(
+      is.na(Cases_inla),
+      "Tidak teramati",
+      "Teramati"
+    ),
+
+    Kategori_risiko = case_when(
+      is.na(P_exc) ~ "Tidak terklasifikasi",
+      P_exc >= 0.95 ~ "Risiko tinggi",
+      P_exc >= 0.80 ~ "Waspada",
+      P_exc >= 0.20 ~ "Tidak pasti",
+      P_exc >= 0.05 ~ "Cenderung rendah",
+      P_exc < 0.05 ~ "Risiko rendah"
+    )
+  ) %>%
+  mutate(
+    Kategori_risiko = factor(
+      Kategori_risiko,
+      levels = c(
+        "Risiko tinggi",
+        "Waspada",
+        "Tidak pasti",
+        "Cenderung rendah",
+        "Risiko rendah"
+      )
+    ),
+    Status_data = factor(
+      Status_data,
+      levels = c("Teramati", "Tidak teramati")
+    )
+  )
+
+# Ringkasan jumlah county berdasarkan kategori dan status data
+policy_summary <- policy_data %>%
+  count(
+    Kategori_risiko,
+    Status_data,
+    .drop = FALSE,
+    name = "Jumlah"
+  ) %>%
+  tidyr::pivot_wider(
+    names_from = Status_data,
+    values_from = Jumlah,
+    values_fill = 0
+  ) %>%
+  mutate(
+    Total = Teramati + `Tidak teramati`,
+    Persentase = 100 * Total / nrow(policy_data)
+  )
+
+# Menampilkan tabel ringkasan
+policy_summary %>%
+  transmute(
+    `Kategori risiko` = Kategori_risiko,
+    `Kasus teramati` = Teramati,
+    `Tanpa data` = `Tidak teramati`,
+    `Jumlah county` = Total,
+    `Persentase (%)` = round(Persentase, 2)
+  ) %>%
+  knitr::kable(
+    caption = "Ringkasan kategori risiko relatif dan ketersediaan data TB.",
+    booktabs = TRUE,
+    align = "lrrrr"
+  ) %>%
+  kableExtra::kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE,
+    position = "center"
+  )
+
+# Pemeriksaan jumlah wilayah
+stopifnot(nrow(policy_data) == 3222)
+
+```
+
+# Daftar Pustaka {-}
+<div id="refs"></div>
